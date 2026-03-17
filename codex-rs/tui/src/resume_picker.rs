@@ -89,7 +89,7 @@ struct PageLoadRequest {
     cursor: Option<Cursor>,
     request_token: usize,
     search_token: Option<usize>,
-    default_provider: String,
+    provider_filter: Option<String>,
     sort_key: ThreadSortKey,
 }
 
@@ -116,8 +116,7 @@ enum BackgroundEvent {
 /// new sessions appear during pagination.
 ///
 /// Filtering happens in two layers:
-/// 1. Provider and source filtering at the backend (only interactive CLI sessions
-///    for the current model provider).
+/// 1. Source filtering at the backend (only interactive sessions).
 /// 2. Working-directory filtering at the picker (unless `--all` is passed).
 pub async fn run_resume_picker(
     tui: &mut Tui,
@@ -144,7 +143,7 @@ async fn run_session_picker(
     let alt = AltScreenGuard::enter(tui);
     let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
-    let default_provider = config.model_provider_id.to_string();
+    let provider_filter = None;
     let codex_home = config.codex_home.as_path();
     let filter_cwd = if show_all {
         None
@@ -158,15 +157,14 @@ async fn run_session_picker(
         let tx = loader_tx.clone();
         let config = config.clone();
         tokio::spawn(async move {
-            let provider_filter = vec![request.default_provider.clone()];
             let page = RolloutRecorder::list_threads(
                 &config,
                 PAGE_SIZE,
                 request.cursor.as_ref(),
                 request.sort_key,
                 INTERACTIVE_SESSION_SOURCES,
-                Some(provider_filter.as_slice()),
-                request.default_provider.as_str(),
+                request.provider_filter.as_ref().map(std::slice::from_ref),
+                request.provider_filter.as_deref().unwrap_or_default(),
                 /*search_term*/ None,
             )
             .await;
@@ -182,7 +180,7 @@ async fn run_session_picker(
         codex_home.to_path_buf(),
         alt.tui.frame_requester(),
         page_loader,
-        default_provider.clone(),
+        provider_filter,
         show_all,
         filter_cwd,
         action,
@@ -268,7 +266,7 @@ struct PickerState {
     next_search_token: usize,
     page_loader: PageLoader,
     view_rows: Option<usize>,
-    default_provider: String,
+    provider_filter: Option<String>,
     show_all: bool,
     filter_cwd: Option<PathBuf>,
     action: SessionPickerAction,
@@ -361,7 +359,7 @@ impl PickerState {
         codex_home: PathBuf,
         requester: FrameRequester,
         page_loader: PageLoader,
-        default_provider: String,
+        provider_filter: Option<String>,
         show_all: bool,
         filter_cwd: Option<PathBuf>,
         action: SessionPickerAction,
@@ -386,7 +384,7 @@ impl PickerState {
             next_search_token: 0,
             page_loader,
             view_rows: None,
-            default_provider,
+            provider_filter,
             show_all,
             filter_cwd,
             action,
@@ -520,7 +518,7 @@ impl PickerState {
             cursor: None,
             request_token,
             search_token,
-            default_provider: self.default_provider.clone(),
+            provider_filter: self.provider_filter.clone(),
             sort_key: self.sort_key,
         });
     }
@@ -790,7 +788,7 @@ impl PickerState {
             cursor: Some(cursor),
             request_token,
             search_token,
-            default_provider: self.default_provider.clone(),
+            provider_filter: self.provider_filter.clone(),
             sort_key: self.sort_key,
         });
     }
@@ -1573,7 +1571,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -1651,7 +1649,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -1887,7 +1885,7 @@ mod tests {
             tempdir.path().to_path_buf(),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -1954,7 +1952,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -2023,7 +2021,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -2046,6 +2044,31 @@ mod tests {
         let guard = recorded_requests.lock().unwrap();
         assert_eq!(guard.len(), 1);
         assert!(guard[0].search_token.is_none());
+    }
+
+    #[test]
+    fn initial_load_requests_all_providers() {
+        let recorded_requests: Arc<Mutex<Vec<PageLoadRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let request_sink = recorded_requests.clone();
+        let loader: PageLoader = Arc::new(move |req: PageLoadRequest| {
+            request_sink.lock().expect("record request").push(req);
+        });
+
+        let mut state = PickerState::new(
+            PathBuf::from("/tmp"),
+            FrameRequester::test_dummy(),
+            loader,
+            None,
+            true,
+            None,
+            SessionPickerAction::Resume,
+        );
+
+        state.start_initial_load();
+
+        let guard = recorded_requests.lock().expect("requests");
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].provider_filter, None);
     }
 
     #[test]
@@ -2104,7 +2127,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -2134,7 +2157,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -2179,7 +2202,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -2219,7 +2242,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,
@@ -2264,7 +2287,7 @@ mod tests {
             PathBuf::from("/tmp"),
             FrameRequester::test_dummy(),
             loader,
-            String::from("openai"),
+            None,
             true,
             None,
             SessionPickerAction::Resume,

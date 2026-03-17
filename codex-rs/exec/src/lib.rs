@@ -1400,7 +1400,6 @@ async fn resolve_resume_path(
     args: &crate::cli::ResumeArgs,
 ) -> anyhow::Result<Option<PathBuf>> {
     if args.last {
-        let default_provider_filter = vec![config.model_provider_id.clone()];
         let filter_cwd = if args.all {
             None
         } else {
@@ -1412,7 +1411,7 @@ async fn resolve_resume_path(
             /*cursor*/ None,
             codex_core::ThreadSortKey::UpdatedAt,
             &[],
-            Some(default_provider_filter.as_slice()),
+            None,
             &config.model_provider_id,
             filter_cwd,
         )
@@ -1610,7 +1609,15 @@ fn build_review_request(args: &ReviewArgs) -> anyhow::Result<ReviewRequest> {
 mod tests {
     use super::*;
     use codex_otel::set_parent_from_w3c_trace_context;
+    use codex_protocol::ThreadId;
     use codex_protocol::config_types::ApprovalsReviewer;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::RolloutItem;
+    use codex_protocol::protocol::RolloutLine;
+    use codex_protocol::protocol::SessionMeta;
+    use codex_protocol::protocol::SessionMetaLine;
+    use codex_protocol::protocol::SessionSource;
+    use codex_protocol::protocol::UserMessageEvent;
     use opentelemetry::trace::TraceContextExt;
     use opentelemetry::trace::TraceId;
     use opentelemetry::trace::TracerProvider as _;
@@ -1921,5 +1928,88 @@ mod tests {
             event.approvals_reviewer,
             ApprovalsReviewer::GuardianSubagent
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_resume_path_last_ignores_current_provider_filter() {
+        let codex_home = tempdir().expect("create temp codex home");
+        let cwd = tempdir().expect("create temp cwd");
+        let thread_id = ThreadId::new();
+        let rollout_path = codex_home
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("03")
+            .join("17")
+            .join(format!("rollout-2026-03-17T00-00-00-{thread_id}.jsonl"));
+        std::fs::create_dir_all(
+            rollout_path
+                .parent()
+                .expect("rollout path should have a parent"),
+        )
+        .expect("create rollout parent");
+
+        let timestamp = "2026-03-17T00:00:00Z".to_string();
+        let session_meta = RolloutLine {
+            timestamp: timestamp.clone(),
+            item: RolloutItem::SessionMeta(SessionMetaLine {
+                meta: SessionMeta {
+                    id: thread_id,
+                    forked_from_id: None,
+                    timestamp: timestamp.clone(),
+                    cwd: cwd.path().to_path_buf(),
+                    originator: "codex-exec-tests".to_string(),
+                    cli_version: "0.0.0-test".to_string(),
+                    source: SessionSource::Cli,
+                    agent_nickname: None,
+                    agent_role: None,
+                    model_provider: Some("packycode".to_string()),
+                    base_instructions: None,
+                    dynamic_tools: None,
+                    memory_mode: None,
+                },
+                git: None,
+            }),
+        };
+        let user_message = RolloutLine {
+            timestamp,
+            item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+                message: "resume me".to_string(),
+                images: None,
+                local_images: Vec::new(),
+                text_elements: Vec::new(),
+            })),
+        };
+        std::fs::write(
+            &rollout_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&session_meta).expect("serialize session meta"),
+                serde_json::to_string(&user_message).expect("serialize user message"),
+            ),
+        )
+        .expect("write rollout");
+
+        let mut config = ConfigBuilder::default()
+            .codex_home(codex_home.path().to_path_buf())
+            .fallback_cwd(Some(cwd.path().to_path_buf()))
+            .build()
+            .await
+            .expect("build config");
+        config.model_provider_id = "openai".to_string();
+
+        let args = crate::cli::ResumeArgs {
+            session_id: None,
+            last: true,
+            all: false,
+            images: Vec::new(),
+            prompt: None,
+        };
+
+        let resolved = resolve_resume_path(&config, &args)
+            .await
+            .expect("resolve resume path");
+
+        assert_eq!(resolved, Some(rollout_path));
     }
 }
